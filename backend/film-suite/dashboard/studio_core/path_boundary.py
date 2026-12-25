@@ -1230,6 +1230,45 @@ def _posix_rename_exchange(parent_fd: int, source_name: str, placeholder_name: s
 _POSIX_TOMBSTONE_RE = re.compile(TOMBSTONE_PATTERN)
 
 
+def _is_own_tombstone(entry: os.DirEntry[str]) -> bool:
+    # Only a regular file with the exact tombstone name counts; a link or a
+    # folder under that name is someone else's object.
+    return bool(_POSIX_TOMBSTONE_RE.fullmatch(entry.name)) and entry.is_file(follow_symlinks=False)
+
+
+def residue_state_directory(path: Path) -> bool:
+    """Whether ``path`` is a real folder holding our tombstones and nothing else.
+
+    A failed create on POSIX can leave its ``state`` folder behind with the
+    tombstones of its own staged temp inside, because a tombstone keeps the
+    displaced bytes instead of deleting them.  Such a folder is crash residue
+    and may be used again; an empty folder is not residue, since nothing
+    proves who made it.
+    """
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return False
+        with os.scandir(path) as entries:
+            found = list(entries)
+    except OSError:
+        return False
+    return bool(found) and all(_is_own_tombstone(entry) for entry in found)
+
+
+def _posix_create_ready(path: Path) -> bool:
+    # A folder is empty for create when it holds only crash residue of an
+    # earlier create: our tombstones, and optionally a residue state folder.
+    # Nothing is removed here; the residue stays where it is.
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if _is_own_tombstone(entry):
+                continue
+            if entry.name == "state" and residue_state_directory(path / "state"):
+                continue
+            return False
+    return True
+
+
 def _posix_create_tombstone(
     parent_handle: _NativeHandle,
     parent_path: Path,
@@ -3050,8 +3089,12 @@ class PathBoundary:
         try:
             if not identity.is_directory:
                 _raise("invalid_project", "path must be a directory")
-            if operation == "create" and next(path.iterdir(), None) is not None:
-                _raise("project_not_empty", "project directory is not empty")
+            if operation == "create":
+                if os.name == "nt":
+                    if next(path.iterdir(), None) is not None:
+                        _raise("project_not_empty", "project directory is not empty")
+                elif not _posix_create_ready(path):
+                    _raise("project_not_empty", "project directory is not empty")
         finally:
             handle.close()
         return path

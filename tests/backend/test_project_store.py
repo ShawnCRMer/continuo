@@ -2980,7 +2980,54 @@ class ProjectWriteTests(unittest.TestCase):
                 self.assertEqual(list(target.glob(".studio-*.tmp")), [])
                 self.assertEqual(list((target / "state").glob(".studio-*.tmp")), [])
                 self.assertFalse((target / "project.json").exists())
-                self.assertFalse((target / "state").exists())
+                if os.name == "nt":
+                    self.assertFalse((target / "state").exists())
+                elif (target / "state").exists():
+                    # POSIX keeps displaced bytes under private tombstones; the
+                    # state folder may stay, holding nothing else.
+                    residue = list((target / "state").iterdir())
+                    self.assertTrue(residue)
+                    for entry in residue:
+                        self.assertRegex(entry.name, project_store.TOMBSTONE_PATTERN)
+                        self.assertFalse(entry.is_symlink())
+                        self.assertTrue(entry.is_file())
+                created = self.store.create_project(target, "Project A")
+                opened = self.store.read_project(target)
+                self.assertEqual(opened["project_id"], created["project"]["project_id"])
+                self.assertEqual(list(target.glob(".studio-*.tmp")), [])
+                self.assertEqual(list((target / "state").glob(".studio-*.tmp")), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX keeps create residue under tombstones")
+    def test_create_refuses_foreign_file_beside_create_residue(self) -> None:
+        for where in ("root", "state"):
+            with self.subTest(where=where):
+                target = self.projects / f"residue-with-foreign-{where}"
+                target.mkdir()
+                state = target / "state"
+                state.mkdir()
+                tombstone = ".film-suite-tombstone-" + "a" * 32 + ".bin"
+                (target / tombstone).write_bytes(b"")
+                (state / tombstone).write_bytes(b"")
+                foreign = (target if where == "root" else state) / "notes.txt"
+                foreign.write_bytes(b"artist notes")
+                with self.assertRaises(path_boundary.ProjectError) as context:
+                    self.store.create_project(target, "Project A")
+                self.assertEqual(context.exception.code, "project_not_empty")
+                self.assertEqual(foreign.read_bytes(), b"artist notes")
+                self.assertTrue((target / tombstone).is_file())
+                self.assertTrue((state / tombstone).is_file())
+                self.assertFalse((target / "project.json").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX keeps create residue under tombstones")
+    def test_create_refuses_state_folder_without_tombstone(self) -> None:
+        target = self.projects / "empty-state-folder"
+        target.mkdir()
+        (target / "state").mkdir()
+        with self.assertRaises(path_boundary.ProjectError) as context:
+            self.store.create_project(target, "Project A")
+        self.assertEqual(context.exception.code, "project_not_empty")
+        self.assertTrue((target / "state").is_dir())
+        self.assertEqual(list((target / "state").iterdir()), [])
 
     def test_create_root_temp_persistent_pin_failure_cleans_before_identity(self) -> None:
         target = self.projects / "persistent-root-pin-failure"

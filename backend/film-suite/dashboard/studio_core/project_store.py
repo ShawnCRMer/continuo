@@ -54,6 +54,7 @@ from .path_boundary import (
     _posix_linkat_empty_path,
     ensure_private_node,
     ensure_private_profile,
+    residue_state_directory,
     unlink_handle_bound,
     win_link_handle_no_replace,
 )
@@ -1950,14 +1951,20 @@ class ProjectStore:
             _music_invalid()
         return interpretation
 
-    def _create_state_dir(self, directory: Path) -> Path:
+    def _create_state_dir(self, directory: Path, *, reuse_residue: bool = False) -> Path:
         state_dir = directory / "state"
-        try:
-            state_dir.mkdir()
-        except FileExistsError as exc:
-            raise ProjectError("project_io_failed", "project state directory changed during create") from exc
-        except OSError as exc:
-            raise ProjectError("project_io_failed", "state directory could not be created") from exc
+        if reuse_residue:
+            # The residue folder of an earlier failed create is used again as
+            # it is; its tombstones stay, because they are ignored as members.
+            if not residue_state_directory(state_dir):
+                raise ProjectError("project_io_failed", "project state directory changed during create")
+        else:
+            try:
+                state_dir.mkdir()
+            except FileExistsError as exc:
+                raise ProjectError("project_io_failed", "project state directory changed during create") from exc
+            except OSError as exc:
+                raise ProjectError("project_io_failed", "state directory could not be created") from exc
         if state_dir.is_symlink() or not state_dir.is_dir():
             _invalid("project state directory is invalid")
         if os.name != "nt":
@@ -2233,6 +2240,12 @@ class ProjectStore:
         try:
             with lock:
                 members = _members(project_dir)
+                reuse_state = False
+                if os.name != "nt" and "state" in members and residue_state_directory(project_dir / "state"):
+                    # On POSIX a failed create may leave its state folder with
+                    # only tombstones in it; a retry uses that folder again.
+                    members = members - {"state"}
+                    reuse_state = True
                 marker_names: set[str] = set()
                 if members == {".continuo-building"} and allow_building_marker:
                     marker_path = project_dir / ".continuo-building"
@@ -2245,7 +2258,7 @@ class ProjectStore:
                 if members != marker_names:
                     raise ProjectError("project_not_empty", "project directory is not empty")
                 self.boundary.revalidate_directory(project_dir, project_identity)
-                state_dir = self._create_state_dir(project_dir)
+                state_dir = self._create_state_dir(project_dir, reuse_residue=reuse_state)
                 state_identity = self.boundary.pin_directory(state_dir)
                 timestamp = _now_timestamp()
                 project_id = "prj_" + secrets.token_hex(16)
